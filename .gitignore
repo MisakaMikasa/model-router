@@ -26,3 +26,6 @@ dist/
 docs/zh/pr3-review.md
 docs/zh/pr3-comment.md
 AGENTS.md
+
+# E2E runtime state (logs, pids, benchmark outputs)
+/.e2e/

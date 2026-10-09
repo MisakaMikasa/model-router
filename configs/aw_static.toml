@@ -1,0 +1,109 @@
+# AppWorld evaluation, group S (static): classifier only, no bandit.
+# Same router setup as configs/pb_static.toml (PinchBench S); the model pool
+# is the EdgeTRL AppWorld pool-2 ladder (2026-10-04). See
+# docs/zh/appworld_eval_plan.md. Started by scripts/appworld_exp.sh, which
+# exports the environment variables referenced below.
+
+algorithm = "x-router"
+
+[state]
+backend = "memory"
+ttl_secs = 300
+max_entries = 1024
+
+[targets]
+models = ["local-simple", "cloud-medium", "cloud-complex", "cloud-research", "cloud-reasoning"]
+
+[x-router]
+# Every tier is mapped explicitly; local_model only serves as the degrade
+# target on failover.
+local_capability_level = "NONE"
+local_model = "local-simple"
+classifier_preview_chars = 6000
+
+[x-router.tier_models]
+SIMPLE    = "local-simple"
+MEDIUM    = "cloud-medium"
+COMPLEX   = "cloud-complex"
+RESEARCH  = "cloud-research"
+REASONING = "cloud-reasoning"
+
+[x-router.classifier_model]
+enabled = true
+model_path = "/data/models/huggingface/qwen3-0.6b"
+device = "cuda:5"
+dtype = "bfloat16"
+max_input_tokens = 4096
+max_tokens = 16
+
+[gateway]
+host = "127.0.0.1"
+port = 8775
+max_attempts = 0
+decision_log = "${ROUTER_DECISION_LOG:-../.e2e/aw/router_decisions.jsonl}"
+# The driver runs each task with cwd <JW_WORKSPACE_ROOT>/<run>/<task_id>; the
+# path appears in the request, so every call is attributed to its task.
+task_id_pattern = "aw-workspaces/[^/\\s]+/([0-9a-f]{7}_[0-9]+)"
+# AppWorld's apps exist only behind the driver's MCP tool; every other
+# JiuwenSwarm tool (shell, files, todo, cron, skills ...) is dropped.
+keep_tools = ["mcp_appworld_execute_python"]
+
+# Pool-2 ladder (EdgeTRL instance_config.yaml, 2026-10-04): reasoning per
+# tier SIMPLE none / MEDIUM medium / COMPLEX max / RESEARCH max / REASONING
+# high, reasoning text excluded from replies, every provider must honour all
+# parameters. Replies are capped at 10,000 tokens, the pool-2 AppWorld reply
+# cap (max_completion_tokens).
+
+# SIMPLE runs on-device in pool 2 (vLLM, thinking off); here it is simulated
+# on OpenRouter. pretend_local keeps its bill in cost_billed but reports 0 as
+# the real cost. Cerebras is skipped: its window is 65k, every other
+# provider's is 262k+.
+[gateway.backends.local-simple]
+base_url = "https://openrouter.ai/api/v1"
+model = "qwen/qwen3.8-27b"
+api_key_env = "OPENROUTER_API_KEY"
+pretend_local = true
+usage_include = true
+timeout_secs = 900
+max_tokens_cap = 10000
+extra_body = { reasoning = { enabled = false }, provider = { ignore = ["Cerebras"], require_parameters = true } }
+
+# OpenAI reasoning models take no sampling temperature on OpenRouter; with
+# require_parameters a temperature leaves no endpoint (HTTP 404, pool 2).
+[gateway.backends.cloud-medium]
+base_url = "https://openrouter.ai/api/v1"
+model = "openai/gpt-6-luna"
+api_key_env = "OPENROUTER_API_KEY"
+usage_include = true
+timeout_secs = 900
+max_tokens_cap = 10000
+drop_fields = ["temperature", "top_p"]
+extra_body = { reasoning = { enabled = true, effort = "medium", exclude = true }, provider = { require_parameters = true } }
+
+[gateway.backends.cloud-complex]
+base_url = "https://openrouter.ai/api/v1"
+model = "deepseek/deepseek-v4.1-flash"
+api_key_env = "OPENROUTER_API_KEY"
+usage_include = true
+timeout_secs = 900
+max_tokens_cap = 10000
+extra_body = { reasoning = { enabled = true, effort = "max", exclude = true }, provider = { require_parameters = true } }
+
+[gateway.backends.cloud-research]
+base_url = "https://openrouter.ai/api/v1"
+model = "z-ai/glm-5.3"
+api_key_env = "OPENROUTER_API_KEY"
+usage_include = true
+timeout_secs = 900
+max_tokens_cap = 10000
+extra_body = { reasoning = { enabled = true, effort = "max", exclude = true }, provider = { require_parameters = true } }
+
+[gateway.backends.cloud-reasoning]
+base_url = "https://openrouter.ai/api/v1"
+model = "openai/gpt-6.1-sol"
+api_key_env = "OPENROUTER_API_KEY"
+usage_include = true
+timeout_secs = 900
+max_tokens_cap = 10000
+drop_fields = ["temperature", "top_p"]
+extra_body = { reasoning = { enabled = true, effort = "high", exclude = true }, provider = { require_parameters = true } }

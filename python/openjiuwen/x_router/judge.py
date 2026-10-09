@@ -291,8 +291,9 @@ class ApiJudgeBackend(object):
         max_tokens=DEFAULT_MAX_TOKENS,
         headers=None,
         transport=None,
+        extra_body=None,
     ):
-        # type: (str, str, Optional[str], str, float, int, Optional[Mapping[str, str]], Optional[Callable[..., bytes]]) -> None
+        # type: (str, str, Optional[str], str, float, int, Optional[Mapping[str, str]], Optional[Callable[..., bytes]], Optional[Mapping[str, Any]]) -> None
         if not isinstance(base_url, str) or not base_url.strip():
             raise ParamsError("judge_model.base_url must be a non-empty string")
         if not isinstance(model, str) or not model.strip():
@@ -312,16 +313,20 @@ class ApiJudgeBackend(object):
             "Authorization": "Bearer {0}".format(api_key),
         }
         self._headers.update(dict(headers or {}))
+        # Provider-specific request fields (e.g. OpenRouter's ``reasoning``
+        # to keep a thinking model from spending the output budget on it).
+        self._extra_body = dict(extra_body or {})
         self._transport = transport or _urllib_transport
 
     def score(self, request):
         # type: (JudgeRequest) -> str
-        payload = {
+        payload = dict(self._extra_body)
+        payload.update({
             "model": self.model,
             "messages": _messages(request),
             "temperature": 0,
             "max_tokens": self.max_tokens,
-        }
+        })
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         raw = self._transport(self.url, dict(self._headers), body, self.timeout_secs)
         try:
@@ -333,8 +338,10 @@ class ApiJudgeBackend(object):
             content = "".join(
                 str(part.get("text", "")) for part in content if isinstance(part, Mapping)
             )
-        if not isinstance(content, str):
-            raise JudgeError("judge API reply has no text content")
+        if not isinstance(content, str) or not content.strip():
+            choice = data["choices"][0]
+            raise JudgeError("judge API reply has no text content (finish_reason={0!r}, usage={1!r})".format(
+                choice.get("finish_reason"), data.get("usage")))
         return content
 
 
@@ -377,5 +384,6 @@ def judge_from_config(config, classifier=None):
             timeout_secs=config.get("timeout_secs", DEFAULT_TIMEOUT_SECS),
             max_tokens=config.get("max_tokens", DEFAULT_MAX_TOKENS),
             headers=config.get("headers"),
+            extra_body=config.get("extra_body"),
         )
     raise ParamsError("judge_model.kind must be 'local' or 'api', got {0!r}".format(kind))
