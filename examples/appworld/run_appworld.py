@@ -13,9 +13,13 @@ runs each ``execute_python`` call in the world, and grades the world when the
 session ends. Results go to ``<run_dir>/results.jsonl`` (one line per task)
 and ``<run_dir>/tasks/<task_id>/events.jsonl``.
 
-A session ends when JiuwenSwarm sends a terminal event, or the driver
-interrupts it: once the task is complete (after a grace period for the final
-reply), at the step limit, or at the per-task deadline. A session that ends
+A session ends after the Gateway adapter certifies stream cleanup for the
+current request. Final text and ordinary processing-status events are not
+completion certificates. The driver can interrupt once the task is complete
+(after a grace period), at the step limit, or at the per-task deadline; an
+unverified interruption stops the driver before another task. With
+--recover-task-errors the coordinator retains the official task grade and restarts the
+CPU agent/MCP after verified cleanup, keeping EdgeTRL running. A session that ends
 before ``supervisor.complete_task`` is resumed with a short "continue" message
 (at most ``--max-continuations`` times): AppWorld treats a reply without code
 as one more step, while JiuwenSwarm ends the turn.
@@ -42,6 +46,8 @@ from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bridge import AppWorldBridge  # noqa: E402
+from edgetrl_training.trace import official_task_success  # noqa: E402
+from gateway_runtime import BUILD_ID, FINISHED_FIELD, PROBE_METHOD, PROTOCOL, REQUEST_FIELD  # noqa: E402
 
 log = logging.getLogger("appworld-driver")
 
@@ -67,10 +73,15 @@ LOST_CALLS_LIMIT = 5
 # ... and none has arrived for this long. JiuwenSwarm announces a turn's
 # parallel tool calls before it forwards them, so a count alone misfires.
 LOST_CALLS_QUIET_S = 120.0
+TASK_RECOVERY_EXIT = 7
 
 
 class BridgeLinkLost(RuntimeError):
     """execute_python calls are announced by JiuwenSwarm but never reach the bridge."""
+
+
+class LifecycleError(RuntimeError):
+    """The driver cannot prove that the current agent request finished safely."""
 
 
 # AppWorld freezes the clock (freezegun, no tick) for as long as a world is
@@ -132,6 +143,7 @@ def chat_send(prompt: str, session_id: str, cwd: str, mode: str) -> Dict[str, An
             "project_dir": cwd,
             "trusted_dirs": [cwd],
             "agent_ref": {"mode": mode, "id": "default"},
+            "appworld_lifecycle_protocol": PROTOCOL,
         },
     }
 
@@ -147,15 +159,45 @@ def chat_interrupt(session_id: str, mode: str) -> Dict[str, Any]:
 
 
 def is_terminal(event: str, payload: Dict[str, Any]) -> bool:
-    """jiuwenswarm.cli.events.is_terminal_event, copied: the driver cannot import JiuwenSwarm."""
-    if event == "chat.error":
-        return True
-    if event == "chat.final":
-        inner = payload.get("event_type", "")
-        return inner == "team.error" or not inner or inner == "chat.final"
-    if event == "chat.processing_status":
-        return not payload.get("is_processing", True)
-    return False
+    """Only the Gateway adapter's post-cleanup marker ends a request."""
+    return (event == "chat.processing_status" and payload.get("is_processing") is False
+            and payload.get(FINISHED_FIELD) is True)
+
+
+async def verify_protocol(ws) -> str:
+    """Probe a local-only Gateway method, before dispatching any agent work."""
+    ack = json.loads(await asyncio.wait_for(ws.recv(), 5))
+    if ack.get("type") != "event" or ack.get("event") != "connection.ack":
+        raise LifecycleError("expected Gateway connection.ack")
+    probe_id = "aw-probe-" + uuid.uuid4().hex[:12]
+    await ws.send(json.dumps({"type": "req", "id": probe_id, "method": PROBE_METHOD, "params": {}}))
+
+    async def response():
+        while True:
+            data = json.loads(await ws.recv())
+            if data.get("type") == "res" and data.get("id") == probe_id:
+                return data
+
+    try:
+        result = await asyncio.wait_for(response(), 5)
+    except asyncio.TimeoutError as exc:
+        raise LifecycleError("Gateway lifecycle probe timed out; restart with the AppWorld launcher") from exc
+    if result.get("ok") is not True or (result.get("payload") or {}).get("protocol") != PROTOCOL:
+        raise LifecycleError("Gateway lacks AppWorld lifecycle protocol; restart with the AppWorld launcher")
+    if (result.get("payload") or {}).get("build_id") != BUILD_ID:
+        raise LifecycleError("Gateway lifecycle adapter is stale; restart with the AppWorld launcher")
+    return result["payload"]["build_id"]
+
+
+def preflight_gateway(url: str) -> None:
+    import websockets
+
+    async def probe():
+        async with websockets.connect(url, max_size=8 * 2**20, close_timeout=2) as ws:
+            await verify_protocol(ws)
+
+    with asyncio.Runner(loop_factory=RealClockLoop) as runner:
+        runner.run(probe())
 
 
 class Episode:
@@ -182,6 +224,16 @@ class Episode:
         self.announced_at_receipt = 0  # announced count when a call last reached the bridge
         self.received_seen = bridge.received
         self.last_receipt = real_monotonic()
+        self.lifecycle_verified = False
+        self.gateway_build_id: Optional[str] = None
+        self.request_ids: List[str] = []
+        if getattr(args, "edgetrl", False):
+            # Optional metadata only. Failure must not interrupt the agent.
+            try:
+                from edgetrl_training.driver import prepare
+                prepare(self)
+            except Exception:
+                log.exception("Training manifest preparation failed; agent continues")
 
     def should_continue(self, interrupted_at: Optional[float], started: float) -> bool:
         return (
@@ -237,39 +289,84 @@ class Episode:
         self.cwd.mkdir(parents=True, exist_ok=True)
         self.events_path.parent.mkdir(parents=True, exist_ok=True)
         prompt = render_prompt(self.world.task)
+        if getattr(self.args, "agent_profile", "tina") == "appworld_native":
+            from agent_profile import write_profile
+            root = (os.environ.get("AW_APPWORLD_PROFILE_ROOT")
+                    or os.environ.get("AW_EDGETRL_TRACE_ROOT"))
+            if not root:
+                raise ValueError("appworld_native requires AW_APPWORLD_PROFILE_ROOT or AW_EDGETRL_TRACE_ROOT")
+            profile = write_profile(
+                self.world.task, os.environ["APPWORLD_ROOT"], root, self.session_id,
+                self.events_path.parent / "agent_profile.json",
+            )
+            prompt = profile["query"]
+            self.note("agent_profile", profile=profile["profile"],
+                      source_sha256=profile["source_sha256"], example_count=profile["example_count"])
         self.note("prompt", session_id=self.session_id, cwd=str(self.cwd), prompt=prompt)
         started = real_monotonic()
         interrupted_at: Optional[float] = None
-        self.bridge.activate()
+        receiving = None
         try:
             async with websockets.connect(self.args.gateway_url, max_size=8 * 2**20,
                                           ping_interval=20, ping_timeout=60, close_timeout=2) as ws:
-                ack = json.loads(await ws.recv())
-                if ack.get("type") != "event" or ack.get("event") != "connection.ack":
-                    raise ConnectionError("expected connection.ack, got {0}".format(ack))
-                await ws.send(json.dumps(chat_send(prompt, self.session_id, str(self.cwd), self.args.mode), ensure_ascii=False))
+                self.gateway_build_id = await verify_protocol(ws)
+                self.bridge.activate()
+                request = chat_send(prompt, self.session_id, str(self.cwd), self.args.mode)
+                self.request_ids.append(request["id"])
+                self.note("chat_send", request_id=request["id"], continuation=0, protocol=PROTOCOL)
+                await ws.send(json.dumps(request, ensure_ascii=False))
+                processing_started = False
                 receiving = asyncio.ensure_future(ws.recv())
                 while True:
                     call = self.bridge.next_call()
                     if call is not None:
                         call.reply(self.execute(call.code))
-                        continue
                     done, _ = await asyncio.wait({receiving}, timeout=0.2)
                     if receiving in done:
                         data = json.loads(receiving.result())
+                        if (data.get("type") == "res" and data.get("id") == request["id"]
+                                and data.get("ok") is False):
+                            raise RuntimeError("chat.send rejected: {0}".format(
+                                data.get("error") or data.get("payload")))
                         if data.get("type") == "event":
                             event, payload = data.get("event", ""), data.get("payload") or {}
-                            self.on_event(event, payload)
-                            if is_terminal(event, payload):
-                                self.note("terminal", event=event)
+                            same_session = payload.get("session_id") == self.session_id
+                            current_request = payload.get(REQUEST_FIELD) == request["id"]
+                            if same_session and event.startswith("chat.") and not payload.get(REQUEST_FIELD):
+                                raise LifecycleError("Gateway event missing AppWorld request identity: " + event)
+                            if same_session and not current_request:
+                                self.note("ignored_event", event=event, request_id=payload.get(REQUEST_FIELD),
+                                          current_request_id=request["id"], reason="stale request")
+                            if same_session and current_request:
+                                self.on_event(event, payload)
+                                if event == "chat.processing_status" and payload.get("is_processing") is True:
+                                    processing_started = True
+                                    self.note("processing_start", request_id=request["id"])
+                            if same_session and current_request and is_terminal(event, payload):
+                                if not processing_started:
+                                    raise LifecycleError("request finished without its processing start")
+                                if interrupted_at is not None:
+                                    raise LifecycleError("request interrupted; AgentServer shutdown is not verified")
+                                self.note("terminal", event=event, request_id=request["id"], stream_finished=True)
                                 if self.should_continue(interrupted_at, started):
                                     # AppWorld counts a reply without code as a step and
                                     # goes on; JiuwenSwarm ends the session instead (e.g.
                                     # a reply cut off by the token cap). Resume it.
                                     self.continuations += 1
                                     self.note("continue", n=self.continuations, steps=self.steps)
-                                    await ws.send(json.dumps(chat_send(CONTINUE_PROMPT, self.session_id, str(self.cwd), self.args.mode), ensure_ascii=False))
+                                    request = chat_send(CONTINUE_PROMPT, self.session_id, str(self.cwd), self.args.mode)
+                                    self.request_ids.append(request["id"])
+                                    self.note("chat_send", request_id=request["id"], continuation=self.continuations,
+                                              protocol=PROTOCOL)
+                                    processing_started = False
+                                    await ws.send(json.dumps(request, ensure_ascii=False))
                                 else:
+                                    if not self.completed:
+                                        if self.steps >= self.args.max_steps:
+                                            self.stop_reason = "max_steps"
+                                        elif real_monotonic() - started >= self.args.task_timeout_s:
+                                            self.stop_reason = "timeout"
+                                    self.lifecycle_verified = True
                                     break
                         receiving = asyncio.ensure_future(ws.recv())
                     if self.bridge.received != self.received_seen:
@@ -296,9 +393,11 @@ class Episode:
                         await ws.send(json.dumps(chat_interrupt(self.session_id, self.args.mode)))
                     if interrupted_at is not None and now - interrupted_at > self.args.interrupt_wait_s:
                         self.note("abandon", waited_s=round(now - interrupted_at, 1))
-                        break
-                receiving.cancel()
+                        raise LifecycleError("interrupt deadline reached without verified agent shutdown; stopping run")
         finally:
+            if receiving is not None:
+                receiving.cancel()
+                await asyncio.gather(receiving, return_exceptions=True)
             self.bridge.deactivate()
             self.wall_s = round(real_monotonic() - started, 1)
 
@@ -335,9 +434,12 @@ def run_task(args: argparse.Namespace, bridge: AppWorldBridge, task_id: str, non
             record["error"] = "{0}: {1}".format(type(exc).__name__, exc)
             episode.note("driver_error", traceback=traceback.format_exc())
             log.error("task %s: %s", task_id, record["error"])
+        finally:
+            loop.close()
         tracker = world.evaluate()
         record.update({
             "success": bool(tracker.success),
+            "official_success": bool(tracker.success),
             "difficulty": tracker.difficulty,
             "pass_count": tracker.pass_count,
             "num_tests": tracker.num_tests,
@@ -350,7 +452,22 @@ def run_task(args: argparse.Namespace, bridge: AppWorldBridge, task_id: str, non
             "tool_calls": episode.tool_calls,
             "chat_errors": episode.chat_errors,
             "final_text": episode.final_text[:500],
+            "driver_lifecycle": {"protocol": PROTOCOL, "verified": episode.lifecycle_verified,
+                                 "gateway_adapter_sha256": episode.gateway_build_id, "request_ids": episode.request_ids},
         })
+    if getattr(args, "edgetrl", False):
+        if getattr(args, "recover_task_errors", False) and not episode.lifecycle_verified:
+            # The coordinator stops the old agent and drains the proxy first.
+            # Finalizing now could race another model call from that agent.
+            record["edgetrl"] = {"ok": False, "delivery": "deferred",
+                                 "artifacts": str(getattr(episode, "edgetrl_path", ""))}
+        else:
+            if getattr(args, "recover_task_errors", False) and record["stop_reason"] in {"max_steps", "timeout"}:
+                record["error"] = "task budget exhausted"
+                if os.environ.get("AW_OFFICIAL_TASK_GRADES") == "0":
+                    record["success"] = False  # Compatibility with an already-running old coordinator.
+            from edgetrl_training.driver import finish
+            finish(episode, record)
     return record
 
 
@@ -364,6 +481,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--experiment-name", default="", help="AppWorld experiment name (default: jiuwenswarm/<run-label>)")
     parser.add_argument("--gateway-url", default=os.environ.get("JW_GATEWAY_URL", "ws://127.0.0.1:29001/tui"))
     parser.add_argument("--mode", default=os.environ.get("JW_MODE", "agent"))
+    parser.add_argument("--agent-profile", choices=("tina", "appworld_native"),
+                        default=os.environ.get("AW_AGENT_PROFILE", "tina"))
     parser.add_argument("--workspace-root", default=os.environ.get("JW_WORKSPACE_ROOT", ".e2e/aw/aw-workspaces"))
     parser.add_argument("--mcp-host", default="127.0.0.1")
     parser.add_argument("--mcp-port", type=int, default=int(os.environ.get("AW_MCP_PORT", "8790")))
@@ -374,8 +493,34 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--max-continuations", type=int, default=3,
                         help="resume a session that ends before complete_task at most this many times")
     parser.add_argument("--skip-done", action="store_true", help="skip tasks already in results.jsonl")
+    parser.add_argument("--recover-task-errors", action="store_true",
+                        help="save the official grade and exit 7 when coordinator-managed cleanup is needed")
+    parser.add_argument("--resume-results", action="store_true",
+                        help="skip saved task/rollout pairs during a coordinator restart")
     parser.add_argument("--wait-gateway-s", type=float, default=600.0, help="wait this long for the JiuwenSwarm Gateway")
+    parser.add_argument("--edgetrl", action="store_true", help="observe model/tool turns for EdgeTRL (default off)")
+    parser.add_argument("--edgetrl-url", default="http://127.0.0.1:37711")
+    parser.add_argument("--edgetrl-trace-root", default=os.environ.get("AW_EDGETRL_TRACE_ROOT", ""))
+    parser.add_argument("--edgetrl-report", action="store_true", help="submit outcomes; requires a training-enabled EdgeTRL backend")
+    parser.add_argument("--allow-invalid-eval-traces", action="store_true",
+                        help="retain official evaluation grades after passive observer errors; forbidden for training")
+    parser.add_argument("--edgetrl-settlement-timeout-s", type=float, default=2000.0)
+    parser.add_argument("--rollouts-per-task", type=int, default=1, help="fresh episodes per task; >1 supplies process-GRPO group metadata")
     args = parser.parse_args(argv)
+    if args.resume_results and not args.recover_task_errors:
+        parser.error("--resume-results requires coordinator-managed --recover-task-errors")
+    if args.resume_results and args.rollouts_per_task > 1 and not os.environ.get("JW_RUN_NONCE"):
+        parser.error("grouped recovery requires a stable JW_RUN_NONCE")
+    if args.recover_task_errors and args.allow_invalid_eval_traces:
+        parser.error("choose managed recovery or legacy --allow-invalid-eval-traces continuation")
+    if args.allow_invalid_eval_traces and (args.edgetrl_report or args.rollouts_per_task > 1):
+        parser.error("--allow-invalid-eval-traces requires evaluation without training reports")
+    if args.rollouts_per_task < 1:
+        parser.error("--rollouts-per-task must be positive")
+    if (args.edgetrl_report or args.rollouts_per_task > 1) and not args.edgetrl:
+        parser.error("reporting/grouped rollouts require --edgetrl")
+    if args.edgetrl and (not args.edgetrl_trace_root or args.skip_done):
+        parser.error("--edgetrl requires a shared trace root and does not support --skip-done")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
     from appworld import load_task_ids
@@ -389,6 +534,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         task_ids = task_ids[: args.limit]
     results_path = run_dir / "results.jsonl"
     done = set()
+    done_rollouts = set()
+    if args.resume_results and results_path.exists():
+        saved = [json.loads(line) for line in results_path.read_text().splitlines() if line.strip()]
+        if any(row.get("recovery_required") and not row.get("recovery_completed") for row in saved):
+            parser.error("coordinator must verify failed-task cleanup before resuming")
+        done_rollouts = {(row["task_id"], row.get("rollout_index", 0)) for row in saved}
+        if (len(done_rollouts) != len(saved) or not done_rollouts <=
+                {(task, rollout) for task in task_ids for rollout in range(args.rollouts_per_task)}):
+            parser.error("saved task/rollout pairs are duplicated or outside this run")
     if args.skip_done and results_path.exists():
         done = {json.loads(line)["task_id"] for line in results_path.read_text().splitlines() if line.strip()}
 
@@ -400,27 +554,76 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not wait_for_gateway(args.gateway_url, args.wait_gateway_s):
         log.error("JiuwenSwarm Gateway %s not reachable after %ss", args.gateway_url, args.wait_gateway_s)
         return 2
+    try:
+        preflight_gateway(args.gateway_url)
+    except Exception as exc:
+        log.error("Gateway lifecycle preflight failed before opening any task: %s", exc)
+        return 6
     nonce = os.environ.get("JW_RUN_NONCE") or time.strftime("%Y%m%d%H%M%S") + uuid.uuid4().hex[:4]
+    args.edgetrl_collection = f"{args.run_label}:{nonce}"
     log.info("MCP bridge at %s; %d tasks; run %s; nonce %s", bridge.url, len(task_ids), args.run_label, nonce)
 
     passed = ran = 0
-    for index, task_id in enumerate(task_ids, 1):
-        if task_id in done:
+    task_rollouts = [(task_id, rollout) for task_id in task_ids for rollout in range(args.rollouts_per_task)]
+    for index, (task_id, rollout_index) in enumerate(task_rollouts, 1):
+        if task_id in done or (task_id, rollout_index) in done_rollouts:
             continue
         started = real_time()
+        episode_args = argparse.Namespace(**vars(args))
+        episode_args.edgetrl_rollout_index = rollout_index
+        episode_nonce = nonce
+        if args.rollouts_per_task > 1:
+            suffix = f"r{rollout_index:03d}"
+            episode_args.run_dir = str(run_dir / "rollouts" / suffix)
+            episode_args.run_label = f"{args.run_label}/{suffix}"
+            episode_args.experiment_name = f"{args.experiment_name}/{suffix}"
+            episode_nonce = f"{nonce}-{suffix}"
         try:
-            record = run_task(args, bridge, task_id, nonce)
+            record = run_task(episode_args, bridge, task_id, episode_nonce)
         except BridgeLinkLost as exc:
             log.error("task %s: %s; stopping the run", task_id, exc)
             return 3
         record["started"] = started
+        if os.environ.get("AW_OFFICIAL_TASK_GRADES") != "0":
+            record["success"] = official_task_success(record)
+        if args.rollouts_per_task > 1:
+            record["rollout_index"] = rollout_index
+            record["rollout_group_size"] = args.rollouts_per_task
+        if args.recover_task_errors:
+            report = record.get("edgetrl", {})
+            lifecycle = record.get("driver_lifecycle", {})
+            verified = lifecycle.get("protocol") == PROTOCOL and lifecycle.get("verified") is True
+            reason = ("unverified_lifecycle" if not verified else
+                      record["stop_reason"] if record["stop_reason"] in {"max_steps", "timeout", "driver_error"} else
+                      "incomplete_model_trace" if args.edgetrl and not report.get("ok") else None)
+            if reason:
+                record.setdefault("official_success", record["success"])
+                record.update(failure_reason=reason,
+                              recovery_required=(not args.edgetrl or report.get("delivery") in
+                                                 {"deferred", "settled", "recorded_only"}))
+                if os.environ.get("AW_OFFICIAL_TASK_GRADES") == "0":
+                    record["success"] = False  # Temporary compatibility for old live supervisors.
         with open(results_path, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
         ran += 1
         passed += int(record["success"])
         log.info("[%d/%d] %s success=%s stop=%s steps=%d wall=%ss tools=%s (%d/%d passed)",
-                 index, len(task_ids), task_id, record["success"], record["stop_reason"], record["steps"],
+                 index, len(task_rollouts), task_id, record["success"], record["stop_reason"], record["steps"],
                  record["wall_s"], record["tool_calls"], passed, ran)
+        if record.get("recovery_required"):
+            log.warning("Task needs recovery (%s), official_success=%s; cleanup required before next task",
+                        record["failure_reason"], record["official_success"])
+            return TASK_RECOVERY_EXIT
+        lifecycle = record.get("driver_lifecycle", {})
+        if lifecycle.get("protocol") != PROTOCOL or lifecycle.get("verified") is not True:
+            log.error("Unverified agent lifecycle; diagnostic grade saved, stopping before next task")
+            return 6
+        if args.edgetrl and not record["edgetrl"]["ok"]:
+            if args.allow_invalid_eval_traces:
+                log.warning("Evaluation trace invalid; official grade retained, continuing: %s", record["edgetrl"])
+                continue
+            log.error("Training data/reporting failed; completed task saved, stopping before next episode: %s", record["edgetrl"])
+            return 4
     if bridge.stale_calls:
         log.warning("%d execute_python calls arrived with no active task", bridge.stale_calls)
     return 0

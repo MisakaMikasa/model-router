@@ -403,33 +403,12 @@ class RouterGateway:
         the selected one are candidates; when none qualifies the selection
         stands, so exploration never turns into a degrade.
         """
-        if self.params is None or self.config.explore_epsilon <= 0.0:
-            return None, None
-        tier = self.tier_of(selection)
-        if tier is None or self._random.random() >= self.config.explore_epsilon:
-            return None, None
-        from openjiuwen.x_router import ComplexityLevel
-        level = ComplexityLevel.parse(tier)
-        steps = {"both": (-1, 1), "down": (-1,), "up": (1,)}[self.config.explore_direction]
-        ceiling = ComplexityLevel.parse(self.config.explore_max_tier) if self.config.explore_max_tier else None
-        candidates = []
-        for value in (int(level) + step for step in steps):
-            try:
-                neighbour = ComplexityLevel(value)
-            except ValueError:
-                continue
-            if ceiling is not None and neighbour > ceiling:
-                continue
-            capability = self.params.local_capability
-            if capability is not None and neighbour <= capability:
-                model = self.params.local_model
-            else:
-                model = self.params.model_for(neighbour)
-            if model in targets and model != selection.selected_model_id:
-                candidates.append((neighbour.name, model))
-        if not candidates:
-            return None, None
-        return self._random.choice(candidates)
+        from openjiuwen.x_router.exploration import explore_tier
+        return explore_tier(
+            self.tier_of(selection), selection.selected_model_id, targets, self.params,
+            self.config.explore_epsilon, self.config.explore_direction,
+            self.config.explore_max_tier, self._random,
+        )
 
     # -- request shaping -------------------------------------------------
 

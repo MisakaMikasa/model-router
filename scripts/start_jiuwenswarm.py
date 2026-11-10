@@ -13,8 +13,9 @@ What it does:
   3. checks those ports are free, then runs ``jiuwenswarm-start app``
      (AgentServer + Gateway; no web UI) and waits for the Gateway WebSocket.
 
-JiuwenSwarm is not modified: it is configured exactly as the official docs
-describe, with an OpenAI-compatible endpoint that happens to be the router.
+AppWorld launches use a repository-owned Gateway transport adapter for
+request-correlated, post-cleanup completion events. Installed JiuwenSwarm
+source and agent behavior are preserved.
 """
 
 from __future__ import annotations
@@ -151,7 +152,12 @@ def start(config: c.Config) -> int:
             if not c.port_free("127.0.0.1", port):
                 raise c.E2EError("port {0} ({1}) is in use. Another JiuwenSwarm instance? Stop it, or change JW_*_PORT in configs/e2e.env".format(port, name))
         log_file = c.logs_dir(config) / "jiuwenswarm.log"
-        cmd = [str(c.venv_bin(venv, "jiuwenswarm-start")), "app"]
+        if config.get("AW_MCP_PORT"):
+            # Preserve JiuwenSwarm's app supervision; add request-correlated,
+            # post-cleanup boundaries only to the AppWorld Gateway process.
+            cmd = [str(c.venv_python(venv)), str(c.REPO / "examples/appworld/gateway_runtime.py")]
+        else:
+            cmd = [str(c.venv_bin(venv, "jiuwenswarm-start")), "app"]
         proc = c.spawn_detached(cmd, log_file, cwd=home_dir(config), env=process_env(config))
         c.write_pid(config, "jiuwenswarm", proc.pid, {"gateway_url": gateway_ws_url(config), "log": str(log_file), "home": str(home_dir(config))})
         c.info("waiting for the Gateway on {0} (first start takes ~30–60 s) …".format(gateway_ws_url(config)))
