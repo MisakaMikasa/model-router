@@ -13,7 +13,7 @@ from openjiuwen.harness.prompts.builder import PromptMode, PromptSection
 from openjiuwen.harness.prompts.sections import SectionName
 from openjiuwen.harness.rails.base import DeepAgentRail
 
-from agent_profile import SYSTEM_PROMPT, profile_path
+from agent_profile import appworld_system_prompt, profile_path
 
 _sessions: dict[str, dict] = {}
 
@@ -98,9 +98,10 @@ class AppWorldPromptRail(DeepAgentRail):
     def set_prompt(self):
         builder = self.agent.system_prompt_builder
         identity = builder.get_section(SectionName.IDENTITY)
+        system_prompt = appworld_system_prompt()
         builder.add_section(PromptSection(
             name=SectionName.IDENTITY,
-            content={"en": SYSTEM_PROMPT, "cn": SYSTEM_PROMPT},
+            content={"en": system_prompt, "cn": system_prompt},
             priority=identity.priority if identity else 10,
         ))
         builder.mode = PromptMode.NONE
@@ -115,6 +116,9 @@ class AppWorldPromptRail(DeepAgentRail):
         profile = json.loads(path.read_text())
         if profile["profile"] != "appworld_native" or profile["conversation_id"] != ctx.inputs.conversation_id:
             raise ValueError("AppWorld prompt handoff does not match conversation")
+        if (os.environ.get("AW_APPWORLD_PROMPT_ADDENDUM_FILE")
+                and profile.get("system_prompt") != appworld_system_prompt()):
+            raise ValueError("AppWorld agent prompt differs from the driver profile")
         _sessions[ctx.session.get_session_id()] = profile
         self.set_prompt()
 

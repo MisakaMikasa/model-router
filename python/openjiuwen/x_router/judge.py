@@ -345,8 +345,7 @@ class ApiJudgeBackend(object):
         return content
 
 
-def judge_from_config(config, classifier=None):
-    # type: (Any, Any) -> Any
+def judge_from_config(config, classifier=None, *, transport=None):
     """Build a judge backend from a ``[x-router.judge_model]`` table.
 
     ``kind`` selects the backend. For ``local``, ``share_classifier = true``
@@ -384,6 +383,7 @@ def judge_from_config(config, classifier=None):
             timeout_secs=config.get("timeout_secs", DEFAULT_TIMEOUT_SECS),
             max_tokens=config.get("max_tokens", DEFAULT_MAX_TOKENS),
             headers=config.get("headers"),
+            transport=transport,
             extra_body=config.get("extra_body"),
         )
     raise ParamsError("judge_model.kind must be 'local' or 'api', got {0!r}".format(kind))

@@ -1,0 +1,63 @@
+# Pool 3: Tina B4 hosted inside EdgeTRL, after the frozen base classifier.
+# Use with EdgeTRL examples/appworld_pool3/bandit_instance_config.yaml.
+# This is a bandit-host profile, not a standalone routing-gateway profile:
+# EdgeTRL's YAML owns the classifier, downstream models, transports and prices.
+# The B4 policy, store, judge and exploration settings match aw_bandit_v4.toml.
+
+algorithm = "x-router"
+
+[state]
+backend = "x-router-bandit"
+
+[targets]
+models = ["local-simple", "cloud-medium", "cloud-complex", "cloud-research", "cloud-reasoning"]
+
+[x-router]
+local_capability_level = "NONE"
+local_model = "local-simple"
+classifier_preview_chars = 6000
+
+[x-router.tier_models]
+SIMPLE = "local-simple"
+MEDIUM = "cloud-medium"
+COMPLEX = "cloud-complex"
+RESEARCH = "cloud-research"
+REASONING = "cloud-reasoning"
+
+# EdgeTRL runs the real Qwen3.5-0.8B classifier; no second classifier here.
+[x-router.classifier_model]
+enabled = false
+
+[x-router.bandit]
+enabled = true
+min_neighbors = 5
+margin = 0.3
+lambda_c = 0.22
+cost_ref_usd = 0.005
+
+[x-router.bandit.store]
+retriever_dim = 4096
+max_entries = 4000
+top_k = 10
+min_similarity = 0.5
+forgetting_gamma = 1.0
+pending_ttl_secs = 7200
+exclusion_ttl_secs = 300
+
+[x-router.judge_model]
+kind = "api"
+base_url = "https://openrouter.ai/api/v1"
+model = "deepseek/deepseek-v4-flash"
+# Same credentials as EdgeTRL's downstream calls, loaded by its run launcher.
+api_key_env = "CLOUD_API_KEY"
+timeout_secs = 60
+max_tokens = 1024
+headers = { "X-Title" = "xrouter-bandit-judge" }
+extra_body = { reasoning = { enabled = false } }
+
+[gateway]
+# Only these exploration settings are consumed by EdgeTRL's bandit host.
+explore_epsilon = 0.15
+explore_direction = "both"
+explore_max_tier = "RESEARCH"
+explore_seed = 20260916

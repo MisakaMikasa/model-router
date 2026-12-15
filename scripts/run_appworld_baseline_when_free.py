@@ -187,11 +187,14 @@ def occupied_ports(ports=PORTS):
     return occupied
 
 
-def reserve_gpu(state_dir, candidate, *, shared_memory_fraction=None, shared_headroom_mib=2048):
+def reserve_gpu(state_dir, candidate, *, shared_memory_fraction=None, shared_headroom_mib=2048,
+                concurrent_shared_training=False, shared_eval_slot=1, shared_training_slot=1):
     """Atomically claim a GPU across jobs, then repeat the eligibility check."""
-    # One explicitly requested shared job may coexist with the exclusive job.
-    # Retain the existing shared-slot lock name for compatibility.
     suffix = "-shared-baseline" if shared_memory_fraction is not None else ""
+    if concurrent_shared_training:
+        suffix = "-shared-training" if shared_training_slot == 1 else f"-shared-training-{shared_training_slot}"
+    elif shared_memory_fraction is not None and shared_eval_slot != 1:
+        suffix = f"-shared-eval-{shared_eval_slot}"
     reservation = (state_dir / f"gpu-{candidate['index']}{suffix}.lock").open("a+")
     try:
         fcntl.flock(reservation, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -270,7 +273,7 @@ def relocate_config(source, old_instance, instance, gpu):
 
 
 def training_config(source, old_instance, instance, gpu, *, expected_model_path=BASE_MODEL, cost_ref=0.20,
-                    method="reinforce_pp"):
+                    method="reinforce_pp", min_rounds=None, init_checkpoint=None):
     training = source["router"]["training"]
     if (source["inference"]["training_enabled"]
             or not source["router"]["training_enabled"]
@@ -282,7 +285,10 @@ def training_config(source, old_instance, instance, gpu, *, expected_model_path=
         raise ValueError("training requires the audited router and matching online reward method")
     result = relocate_config(source, old_instance, instance, gpu)
     settings = result["router"]["training"]
-    settings["min_rounds_to_train"] = 5 if method == "grpo" else 10
+    settings["min_rounds_to_train"] = min_rounds if min_rounds is not None else (5 if method == "grpo" else 10)
+    if init_checkpoint is not None:
+        result["router"]["model_path"] = str(init_checkpoint)
+        settings["policy_model_path"] = str(init_checkpoint)
     settings["task_level_cost_weight"] = 0.5
     settings["task_level_cost_ref"] = cost_ref
     # Apply the current attempt budget to fresh and recovered jobs alike;
@@ -302,6 +308,29 @@ def shift_ports(source, offset):
             source[section]["nccl_port"] += delta
     for key in ("nccl_port_inference", "nccl_port_judge"):
         source["runtime"][key] += delta
+
+
+def load_dataset_ids(env, dataset):
+    output = subprocess.check_output([
+        str(Path(env["AW_VENV"]) / "bin/python"), "-c",
+        "import json, sys; from appworld import load_task_ids; "
+        "print(json.dumps(load_task_ids(sys.argv[1])))", dataset,
+    ], cwd=env["APPWORLD_ROOT"], text=True, timeout=60)
+    return json.loads(output)
+
+
+def training_task_ids(path, train, challenge):
+    requested = json.loads(path.read_text())
+    allowed = set(train) | set(challenge)
+    if (not isinstance(requested, list) or len(requested) != len(train)
+            or any(not isinstance(task, str) for task in requested)
+            or len(set(requested)) != len(train) or not set(requested) <= allowed):
+        raise ValueError("Training task list must contain 90 unique train or test_challenge task IDs")
+    selected = set(requested)
+    scenarios = {task.rsplit("_", 1)[0] for task in requested}
+    if any(task.rsplit("_", 1)[0] in scenarios and task not in selected for task in allowed):
+        raise ValueError("Training task list must retain all variants of each selected scenario")
+    return requested
 
 
 def isolated_environment(env, run, instance, offset):
@@ -328,6 +357,8 @@ def isolated_environment(env, run, instance, offset):
         "JW_API_BASE": f"http://127.0.0.1:{37711 + offset}/v1",
         "AW_MCP_PORT": str(8790 + offset),
     }
+    if env.get("AW_APPWORLD_PROMPT_ADDENDUM_FILE"):
+        changes["AW_APPWORLD_PROMPT_ADDENDUM_FILE"] = env["AW_APPWORLD_PROMPT_ADDENDUM_FILE"]
     for role, port in {"AGENT_SERVER": 28092, "WEB": 29000,
                        "GATEWAY": 29001, "FRONTEND": 5181}.items():
         changes[f"JW_{role}_PORT"] = str(port + offset)
@@ -374,14 +405,34 @@ def main():
     parser.add_argument("--resume-run", type=Path, help="recover the completed candidate from a failed REINFORCE++ run")
     parser.add_argument("--resume-baseline-run", "--resume-evaluation-run", dest="resume_baseline_run",
                         type=Path, help="run only unattempted tasks from a stopped baseline or policy evaluation")
+    parser.add_argument("--continuation-plan", type=Path,
+                        help="audited remaining tasks and, for training, a published checkpoint")
     parser.add_argument("--gpu", type=int, help="wait for this specific GPU")
     parser.add_argument("--start-now", action="store_true", help="skip stability delay for an explicitly selected GPU")
     parser.add_argument("--share-gpu", action="store_true", help="allow one extra job on an explicit GPU with router memory plus headroom (8 GiB for training, 2 GiB for evaluation)")
+    parser.add_argument("--shared-eval-slot", type=int, choices=(1, 2), default=1,
+                        help="reserve a separate shared slot for a second concurrent evaluation")
+    parser.add_argument("--concurrent-shared-training", action="store_true",
+                        help="use a separate shared training slot with 16 GiB of optimizer headroom")
+    parser.add_argument("--shared-training-slot", type=int, choices=(1, 2, 3), default=1,
+                        help="select a separate GPU reservation for concurrent training")
     parser.add_argument("--allow-invalid-eval-traces", action="store_true",
                         help="continue evaluation while recording passive observer errors; forbidden for training")
     parser.add_argument("--poll-seconds", type=float, default=30)
     parser.add_argument("--stable-seconds", type=float, default=60)
     parser.add_argument("--cost-ref", type=float, default=0.20, help="training cost reference in USD")
+    parser.add_argument("--min-rounds", type=int,
+                        help="complete task groups per GRPO update or episodes per REINFORCE++ update")
+    parser.add_argument("--training-init-checkpoint", type=Path,
+                        help="merged router weights for a fresh training run with empty optimizer state")
+    parser.add_argument("--task-order-file", type=Path,
+                        help="JSON list ordering every task in the training split")
+    parser.add_argument("--training-task-file", type=Path,
+                        help="JSON list replacing whole training scenarios with test_challenge scenarios")
+    parser.add_argument("--prepare-only", action="store_true",
+                        help="write the effective job config and task list without starting services")
+    parser.add_argument("--train-task-limit", type=int,
+                        help="train on the first N tasks in the selected order")
     parser.add_argument("--job-name", help="separate lock and status pointer for a concurrent experiment")
     parser.add_argument("--port-offset", type=int, help="isolated service port offset (training default: 100)")
     args = parser.parse_args()
@@ -410,13 +461,36 @@ def main():
     elif args.eval_checkpoint is not None or args.policy_label is not None:
         parser.error("--eval-checkpoint and --policy-label require --mode evaluation")
     rollouts_per_task = 4 if args.mode == "grpo" else 1
-    update_window = 5 if args.mode == "grpo" else 10
+    update_window = args.min_rounds if args.min_rounds is not None else (5 if args.mode == "grpo" else 10)
     if args.share_gpu and args.gpu is None:
         parser.error("--share-gpu requires an explicit --gpu")
+    if args.concurrent_shared_training and not (is_training and args.share_gpu):
+        parser.error("--concurrent-shared-training requires training mode and --share-gpu")
+    if args.shared_training_slot != 1 and not args.concurrent_shared_training:
+        parser.error("--shared-training-slot requires --concurrent-shared-training")
+    if args.shared_eval_slot != 1 and (is_training or not args.share_gpu):
+        parser.error("--shared-eval-slot requires a shared evaluation")
     dataset = args.dataset or ("train" if is_training else "test_normal")
     if is_training and dataset != "train":
         parser.error("training runs require --dataset train")
     expected_count = {"train": 90, "dev": 57, "test_normal": 168, "test_challenge": 417}[dataset]
+    dataset_count = expected_count
+    if args.train_task_limit is not None:
+        if (not is_training or args.resume_run or args.continuation_plan
+                or not 1 <= args.train_task_limit <= dataset_count):
+            parser.error("--train-task-limit requires a fresh training run and a limit within the split")
+        expected_count = args.train_task_limit
+    if args.min_rounds is not None and (not is_training or not 1 <= update_window <= expected_count):
+        parser.error("--min-rounds requires training mode and a positive count within the split size")
+    if args.training_init_checkpoint is not None:
+        if not is_training or args.resume_run or args.continuation_plan:
+            parser.error("--training-init-checkpoint requires a fresh training run")
+        args.training_init_checkpoint = args.training_init_checkpoint.resolve()
+        validate_weights(args.training_init_checkpoint)
+    if args.task_order_file is not None and not is_training:
+        parser.error("--task-order-file requires training mode")
+    if args.training_task_file is not None and (not is_training or args.task_order_file is not None):
+        parser.error("--training-task-file requires training mode and replaces --task-order-file")
     offset = args.port_offset if args.port_offset is not None else (800 if args.mode == "fixed" else 700 if args.mode == "evaluation" else 600 if args.mode == "grpo" else 100 if is_training else 0)
     if offset < 0 or max(*PORTS, 37735) + offset > 65535:
         parser.error("port offset must keep every service port within 1..65535")
@@ -438,6 +512,9 @@ def main():
         parser.error("--resume-run requires --mode reinforce_pp")
     if args.resume_baseline_run and args.mode not in {"baseline", "evaluation"}:
         parser.error("evaluation recovery requires --mode baseline or evaluation")
+    if args.continuation_plan and (not (is_training or args.mode == "evaluation")
+                                   or args.resume_run or args.resume_baseline_run):
+        parser.error("--continuation-plan requires policy evaluation or training without other recovery options")
     run = Path(args.run_dir).resolve()
     run.mkdir(parents=True, exist_ok=True)
     state_dir = REPO / ".e2e/aw-edgetrl"
@@ -466,11 +543,18 @@ def main():
                  "gpu2_exception": {"used_mib_below": 2048, "allow_compute_processes": True,
                                     "ignore_utilization": True}}}
     state["allow_invalid_eval_traces"] = args.allow_invalid_eval_traces
+    state["openrouter_ignored_providers"] = [
+        slug.strip() for slug in os.environ.get("EDGETRL_OPENROUTER_IGNORED_PROVIDERS", "").split(",")
+        if slug.strip()
+    ]
     if is_training:
         state["training_settings"] = {"method": args.mode, "min_rounds_to_train": update_window,
                                       "rollouts_per_task": rollouts_per_task,
                                       "task_level_cost_weight": 0.5, "task_level_cost_ref": args.cost_ref,
                                       "expected_updates": expected_count // update_window}
+        if args.training_init_checkpoint is not None:
+            state["router_model"] = str(args.training_init_checkpoint)
+            state["training_settings"]["initial_checkpoint"] = str(args.training_init_checkpoint)
     if args.mode == "evaluation":
         state.update(mode="evaluation", policy_label=args.policy_label,
                      router_model=str(args.eval_checkpoint))
@@ -489,6 +573,16 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     env = os.environ.copy()
+    if prompt_file := env.get("AW_APPWORLD_PROMPT_ADDENDUM_FILE"):
+        if env.get("AW_AGENT_PROFILE") != "appworld_native":
+            raise ValueError("AppWorld prompt addendum requires the appworld_native profile")
+        prompt = Path(prompt_file).read_text(encoding="utf-8").strip()
+        if not prompt:
+            raise ValueError("AppWorld prompt addendum is empty")
+        snapshot = run / "agent_prompt_addendum.txt"
+        snapshot.write_text(prompt + "\n", encoding="utf-8")
+        env["AW_APPWORLD_PROMPT_ADDENDUM_FILE"] = str(snapshot)
+        state["agent_prompt_addendum_file"] = str(snapshot)
     env.setdefault("OMP_NUM_THREADS", "1")
     env.setdefault("MKL_NUM_THREADS", "1")
     env.setdefault("TOKENIZERS_PARALLELISM", "false")
@@ -496,13 +590,33 @@ def main():
     yaml = YAML()
     recovery = recovery_plan(args.resume_run) if args.resume_run else None
     baseline_recovery = baseline_recovery_plan(args.resume_baseline_run) if args.resume_baseline_run else None
-    old_instance = (Path(recovery["previous_run"]) / "backend" if recovery
+    continuation = json.loads(args.continuation_plan.read_text()) if args.continuation_plan else None
+    if continuation and is_training:
+        checkpoint = Path(continuation["checkpoint"]).resolve()
+        validate_weights(checkpoint)
+        version = continuation["policy_version"]
+        if type(version) is not int or version < 0:
+            raise ValueError("continuation needs a nonnegative policy version")
+        recovery = dict(continuation, checkpoint=str(checkpoint))
+    old_instance = (Path(recovery["previous_run"]) / "backend" if recovery and not continuation
                     else Path(baseline_recovery["previous_run"]) / "backend" if baseline_recovery
                     else Path(env["EDGETRL_INSTANCE"]))
-    source_file = f"config.{args.mode}.yaml" if is_training and not recovery else "config.yaml"
+    source_file = f"config.{args.mode}.yaml" if is_training and (not recovery or continuation) else "config.yaml"
     source = yaml.load((old_instance / "conf" / source_file).read_text())
+    if is_training:
+        judge_settings = source["router"]["training"].get("hindsight_judge", {})
+        if prompt_file := judge_settings.get("system_prompt_file"):
+            prompt = Path(prompt_file).read_text(encoding="utf-8").strip()
+            if not prompt:
+                raise ValueError("Hindsight judge system prompt file is empty")
+            snapshot = run / "hindsight_judge_prompt.txt"
+            snapshot.write_text(prompt + "\n", encoding="utf-8")
+            judge_settings["system_prompt_file"] = str(snapshot)
+            state["hindsight_judge_prompt_file"] = str(snapshot)
     shared_fraction = float(source["router"]["gpu_memory_utilization"]) if args.share_gpu else None
     shared_headroom_mib = 8192 if is_training else 2048
+    if args.concurrent_shared_training:
+        shared_headroom_mib = 2 * 8192
     if shared_fraction is not None and not 0 < shared_fraction < 1:
         raise ValueError("shared job requires a router memory fraction between zero and one")
     gpu_eligible = partial(eligible, shared_memory_fraction=shared_fraction,
@@ -510,10 +624,16 @@ def main():
     if args.share_gpu:
         state["gpu_requirement"] = {"shared_gpu": True, "router_memory_fraction": shared_fraction,
                                     "headroom_mib": shared_headroom_mib, "stable_seconds": args.stable_seconds}
+        if args.concurrent_shared_training:
+            state["gpu_requirement"]["concurrent_shared_training"] = True
+            state["gpu_requirement"]["shared_training_slot"] = args.shared_training_slot
+        if args.shared_eval_slot != 1:
+            state["gpu_requirement"]["shared_eval_slot"] = args.shared_eval_slot
     if is_training:
         state["training_settings"].update(
             task_level_reward_mode=source["router"]["training"]["task_level_reward_mode"],
             gamma=source["router"]["training"].get("reinforce_pp", {}).get("gamma"),
+            exploration_epsilon=float(source["router"].get("training_exploration_epsilon", 0.05)),
         )
     if source["router"].get("inference_backend") == "vllm":
         # The driver issues one router request at a time. Avoid compiling and
@@ -525,7 +645,7 @@ def main():
     shift_ports(source, offset)
     make_config = (partial(training_config, expected_model_path=(
         recovery.get("source_checkpoint", BASE_MODEL) if recovery else BASE_MODEL), cost_ref=args.cost_ref,
-        method=args.mode)
+        method=args.mode, min_rounds=update_window, init_checkpoint=args.training_init_checkpoint)
         if is_training else baseline_config)
     if args.mode == "evaluation":
         make_config = partial(evaluation_config, checkpoint=args.eval_checkpoint)
@@ -543,13 +663,34 @@ def main():
     make_config(source, old_instance, run / "backend", 0)
     with (run / "source-config.yaml").open("w") as handle:
         yaml.dump(source, handle)
-    task_output = subprocess.check_output([
-        str(Path(env["AW_VENV"]) / "bin/python"), "-c",
-        f"import json; from appworld import load_task_ids; print(json.dumps(load_task_ids('{dataset}')))",
-    ], cwd=env["APPWORLD_ROOT"], text=True, timeout=60)
-    expected_ids = json.loads(task_output)
-    if len(expected_ids) != expected_count or len(set(expected_ids)) != expected_count:
-        raise ValueError(f"expected {expected_count} unique tasks in {dataset}")
+    expected_ids = load_dataset_ids(env, dataset)
+    if len(expected_ids) != dataset_count or len(set(expected_ids)) != dataset_count:
+        raise ValueError(f"expected {dataset_count} unique tasks in {dataset}")
+    if args.training_task_file is not None:
+        task_file = args.training_task_file.resolve()
+        expected_ids = training_task_ids(task_file, expected_ids, load_dataset_ids(env, "test_challenge"))
+        state["training_task_file"] = str(task_file)
+    if args.task_order_file is not None:
+        ordered = json.loads(args.task_order_file.read_text())
+        if (not isinstance(ordered, list) or not all(isinstance(task_id, str) for task_id in ordered)
+                or len(ordered) != len(expected_ids) or set(ordered) != set(expected_ids)):
+            raise ValueError(f"task order must list every {dataset} task exactly once")
+        expected_ids = ordered
+    if args.train_task_limit is not None:
+        expected_ids = expected_ids[:expected_count]
+    if continuation:
+        original_ids = continuation["original_task_ids"]
+        completed_ids = continuation["completed_task_ids"]
+        completed_set = set(completed_ids)
+        remaining = [task_id for task_id in expected_ids if task_id not in completed_set]
+        if (expected_ids != original_ids or len(completed_set) != len(completed_ids)
+                or not completed_set <= set(expected_ids) or not remaining
+                or remaining != continuation["remaining_task_ids"]):
+            raise ValueError("continuation tasks must partition the frozen dataset in order")
+        write_json(run / "continuation.json", continuation)
+        if not is_training:
+            expected_ids = remaining
+            expected_count = len(remaining)
     if baseline_recovery:
         if expected_ids != baseline_recovery["original_task_ids"]:
             raise ValueError("AppWorld task list changed since the original baseline")
@@ -565,11 +706,21 @@ def main():
         expected_count = len(expected_ids)
         state["recovery"] = recovery
         state["router_model"] = recovery["checkpoint"]
-        state["training_settings"]["expected_updates"] = expected_count // 10
+        state["training_settings"]["expected_updates"] = expected_count // update_window
         write_json(run / "recovery.json", recovery)
     write_json(run / "task_ids.json", expected_ids)
     state["expected_tasks"] = len(expected_ids)
     state["expected_episodes"] = len(expected_ids) * rollouts_per_task
+    if args.prepare_only:
+        instance = run / "backend"
+        config_file = instance / "conf/config.yaml"
+        config_file.parent.mkdir(parents=True, exist_ok=True)
+        with config_file.open("w") as handle:
+            yaml.dump(make_config(source, old_instance, instance, ""), handle)
+        isolated_environment(env, run, instance, offset)
+        publish("prepared")
+        print(f"Prepared {expected_count} {dataset} tasks: {run}", flush=True)
+        return
     summarize = partial(results_summary, expected_ids=expected_ids, rollouts_per_task=rollouts_per_task)
     (run / "watcher.pid").write_text(str(os.getpid()) + "\n")
     publish("waiting_for_gpu")
@@ -615,7 +766,10 @@ def main():
                 selected = None
                 for candidate in ready if not ports else []:
                     reserved = reserve_gpu(state_dir, candidate, shared_memory_fraction=shared_fraction,
-                                           shared_headroom_mib=shared_headroom_mib)
+                                           shared_headroom_mib=shared_headroom_mib,
+                                           concurrent_shared_training=args.concurrent_shared_training,
+                                           shared_eval_slot=args.shared_eval_slot,
+                                           shared_training_slot=args.shared_training_slot)
                     if reserved is not None:
                         gpu_lock, selected = reserved
                         break
@@ -629,9 +783,15 @@ def main():
         if args.mode == "local":
             env.pop("CLOUD_API_KEY", None)
         else:
-            key_file = args.api_key_file or Path.home() / ".openrouter_key"
-            if args.api_key_file is not None or not env.get("CLOUD_API_KEY"):
+            preferred = env.get("AW_OPENROUTER_PRIMARY_KEY_FILE")
+            key_file = args.api_key_file or Path(preferred or Path.home() / ".openrouter_key")
+            if args.api_key_file is not None or preferred or not env.get("CLOUD_API_KEY"):
                 env["CLOUD_API_KEY"] = key_file.read_text().strip()
+                state["api_key_file"] = str(key_file)
+            fallback = env.get("AW_OPENROUTER_FALLBACK_KEY_FILE")
+            if preferred and fallback and key_file.resolve() == Path(preferred).resolve():
+                env["EDGETRL_OPENROUTER_FALLBACK_KEY_FILE"] = fallback
+                state["openrouter_fallback_key_file"] = fallback
             if not env["CLOUD_API_KEY"]:
                 raise RuntimeError("OpenRouter key is empty")
         instance = run / "backend"

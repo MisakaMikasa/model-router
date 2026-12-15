@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 
@@ -21,6 +22,16 @@ SYSTEM_PROMPT = (
     "credentials and variables do not apply to the actual task. "
     "Finish the actual task by executing apis.supervisor.complete_task."
 )
+
+
+def appworld_system_prompt() -> str:
+    path = os.environ.get("AW_APPWORLD_PROMPT_ADDENDUM_FILE")
+    if not path:
+        return SYSTEM_PROMPT
+    addendum = Path(path).read_text(encoding="utf-8").strip()
+    if not addendum:
+        raise ValueError("AppWorld prompt addendum is empty")
+    return f"{SYSTEM_PROMPT}\n\n{addendum}"
 
 
 def profile_path(root: str | Path, conversation_id: str) -> Path:
@@ -85,7 +96,7 @@ def render_profile(task, appworld_root: str | Path) -> dict:
     return {
         "profile": "appworld_native", "source": str(source),
         "source_sha256": hashlib.sha256(template.encode()).hexdigest(),
-        "system_prompt": SYSTEM_PROMPT, "prefix": messages[:-1],
+        "system_prompt": appworld_system_prompt(), "prefix": messages[:-1],
         "query": messages[-1]["content"], "example_count": example_count,
     }
 
